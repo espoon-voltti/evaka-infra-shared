@@ -52,7 +52,7 @@ export function dayKeysForRange(fromMs, toMs) {
 // divides a day never crosses a UTC midnight.
 export function splitIntoChunks(fromMs, toMs, chunkMs) {
   const chunks = []
-  for (let start = fromMs; start < toMs; ) {
+  for (let start = fromMs; start < toMs;) {
     const end = Math.min(Math.floor(start / chunkMs) * chunkMs + chunkMs, toMs)
     chunks.push({ fromMs: start, toMs: end })
     start = end
