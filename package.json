@@ -12,6 +12,6 @@
   "private": true,
   "license": "LGPL-2.1-or-later",
   "devDependencies": {
-    "prettier": "3.10.1"
+    "prettier": "3.10.2"
   }
 }
