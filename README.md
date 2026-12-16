@@ -13,6 +13,9 @@ deployments.
 - [`modules/ops-metrics`](modules/ops-metrics/README.md): Lambdas and an S3
   bucket that collect operational metrics in 5-minute buckets for the
   evaka-update-tracker page.
+- [`modules/github-workflow-dispatch`](modules/github-workflow-dispatch/README.md):
+  Lambda that starts a GitHub Actions workflow on an EventBridge Scheduler
+  schedule, in place of GitHub's own unreliable `on: schedule`.
 
 ## Development
 
