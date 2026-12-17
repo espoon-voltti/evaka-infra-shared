@@ -21,7 +21,7 @@ jobs:
     runs-on: ubuntu-latest
     strategy:
       matrix:
-        module: [slack-notifier, waf, ops-metrics]
+        module: [slack-notifier, waf, ops-metrics, github-workflow-dispatch]
     steps:
       - uses: actions/checkout@v7
       - name: Read Terraform version
