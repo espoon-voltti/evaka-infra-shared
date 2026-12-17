@@ -375,3 +375,51 @@ resource "aws_lambda_permission" "eventbridge_invoke_alarm_reminder" {
   principal     = "events.amazonaws.com"
   source_arn    = aws_cloudwatch_event_rule.alarm_reminder[0].arn
 }
+
+# Event alerts: an EventBridge rule per alert -> lambda -> Slack. The input
+# template sends the alert's settings with the event, which keeps them out of
+# the lambda's environment and its 4 KB limit.
+resource "aws_cloudwatch_event_rule" "event_alert" {
+  for_each = var.event_alerts
+
+  name          = "${local.function_name}-${each.key}"
+  description   = each.value.title
+  event_pattern = each.value.event_pattern
+}
+
+resource "aws_cloudwatch_event_target" "event_alert" {
+  for_each = var.event_alerts
+
+  rule = aws_cloudwatch_event_rule.event_alert[each.key].name
+  arn  = aws_lambda_function.slack_notifier.arn
+
+  input_transformer {
+    # EventBridge accepts <aws.events.event.json> only as a bare JSON value,
+    # which jsonencode would quote, so it goes in after encoding.
+    input_template = replace(
+      jsonencode({
+        eventAlert = {
+          title        = each.value.title
+          namePrefix   = var.name_prefix
+          runbook      = each.value.runbook
+          fields       = each.value.fields
+          resourcePath = each.value.resource_path
+          channel      = each.value.channel
+        }
+        event = "EVENT_JSON_PLACEHOLDER"
+      }),
+      "\"EVENT_JSON_PLACEHOLDER\"",
+      "<aws.events.event.json>",
+    )
+  }
+}
+
+resource "aws_lambda_permission" "event_alert" {
+  for_each = var.event_alerts
+
+  statement_id  = "AllowEventAlert-${each.key}"
+  action        = "lambda:InvokeFunction"
+  function_name = aws_lambda_function.slack_notifier.function_name
+  principal     = "events.amazonaws.com"
+  source_arn    = aws_cloudwatch_event_rule.event_alert[each.key].arn
+}
