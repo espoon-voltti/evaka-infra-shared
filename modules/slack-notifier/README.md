@@ -29,6 +29,9 @@ Forwards CloudWatch alarm state changes and application log errors to Slack.
   state change, so without this an alarm that fired days ago and was never
   fixed is only as visible as its original message. On by default, off with
   `alarm_reminder_enabled = false`.
+- Optional EventBridge rules for **event alerts** (`var.event_alerts`), each
+  posting the events it matches with a runbook, see
+  [Event alerts](#event-alerts-event_alerts).
 - Optional CloudWatch **metric alarms** (`var.metric_alarms`, plus a built-in
   backup-failed alarm via `var.backup_failed_alarm_enabled`) wired to
   `var.alarm_sns_topic_arn`, so metric breaches are forwarded to Slack through
@@ -236,6 +239,71 @@ A failed post fails the invocation, so Lambda retries it twice; after that the
 events are only in the log group. Watch the lambda's `Errors` metric to know
 when that happened.
 
+### Event alerts (`event_alerts`)
+
+An event alert is an EventBridge rule whose every matching event the lambda
+posts to Slack as it happens, for events that need a person at once and have no
+metric to alarm on. Unlike an EventBridge rule publishing to the alarm topic,
+the message has the alert's own title, the event's details as fields, and a
+runbook saying what to do:
+
+```hcl
+event_alerts = {
+  access-key-created = {
+    event_pattern = jsonencode({
+      source        = ["aws.iam"]
+      "detail-type" = ["AWS API Call via CloudTrail"]
+      detail        = { eventName = ["CreateAccessKey"] }
+    })
+    title   = "IAM access key created"
+    runbook = <<-EOT
+      1. If *By* is setting up a known integration, nothing more is needed.
+      2. Otherwise delete the key in account {account}.
+    EOT
+    fields  = [{ label = "User", path = "detail.requestParameters.userName" }]
+    channel = "#security"
+  }
+}
+```
+
+- The rule is named `<name_prefix>-slack-notifier-<key>`. Its input template
+  sends the alert's settings to the lambda together with the whole event, so a
+  new alert needs no lambda change.
+- The message is the title and `name_prefix`, then fields. For a CloudTrail
+  API call (`AWS API Call via CloudTrail`) they are the action (with the error
+  code of a failed call), who made it (the role session name and permission set
+  of an Identity Center user), the resource and the time; for any other event,
+  its type, resource and time. The alert's own `fields` follow, up to ten
+  fields in all. Last come the runbook under _What to do_, a link to the
+  CloudTrail event when there is one, and the region and account.
+- The runbook is Slack mrkdwn, in which `{region}`, `{account}` and
+  `{resource}` become the event's own, so a command in it can be copied as it
+  stands. The resource is the first resource of a CloudTrail event, else the
+  event's first resource; `resource_path` names another one with a dotted path
+  into the event.
+- A failed post fails the invocation, and Lambda retries it twice; after that
+  the event is lost. Watch the lambda's `Errors` metric to know when that
+  happened.
+
+CloudTrail delivers API calls to EventBridge only when a trail logs the
+account's management events; an organization trail counts.
+
+An EventBridge rule sees the events of its own region only. To alert on another
+region's events, forward them to this lambda's region with the
+[event-forwarder](../event-forwarder/README.md) module, giving it the
+`event_alert_patterns` output, and the rules here match them again:
+
+```hcl
+module "event_forwarder_eu_north_1" {
+  source    = "git::https://github.com/espoon-voltti/evaka-infra-shared.git//modules/event-forwarder?ref=v25&depth=1"
+  providers = { aws = aws.eu_north_1 }
+
+  name           = "example-utility-eu-north-1"
+  event_patterns = module.slack_notifier.event_alert_patterns
+  event_bus_arn  = "arn:aws:events:eu-west-1:${var.account_id}:event-bus/default"
+}
+```
+
 ### Alarm reminder
 
 Once a day the lambda calls `DescribeAlarms` and posts one message listing
@@ -292,6 +360,7 @@ region.
 | `log_group_names`                    | `list(string)` | no       | `[]`                | CloudWatch log groups to scan and to use for trace-id deep-links. Empty turns the scheduled scan off entirely (no schedule, no Insights grants), leaving an alarm-forwarder-only deployment. The query is eVaka-specific, so other consumers normally want it off. |
 | `log_sources`                        | `map(object)`  | no       | `{}`                | Additional, per-source log scans for other applications' field-name conventions. See [Generalized log scanning](#generalized-log-scanning-log_sources).                                                                                                            |
 | `log_subscriptions`                  | `map(object)`  | no       | `{}`                | Subscription filters pushing a log group's events to the lambda as they arrive. See [Log subscriptions](#log-subscriptions-log_subscriptions).                                                                                                                     |
+| `event_alerts`                       | `map(object)`  | no       | `{}`                | EventBridge rules whose matching events are posted with a runbook. See [Event alerts](#event-alerts-event_alerts).                                                                                                                                                 |
 | `log_query_seconds`                  | `number`       | no       | `300`               | Sliding window for the log-error scan (`log_group_names` and every `log_sources` entry). The 5-minute schedule is hardcoded and assumes this cadence.                                                                                                              |
 | `metric_alarms`                      | `map(object)`  | no       | `{}`                | CloudWatch metric alarms to create, keyed by alarm-name suffix. Routed to `alarm_sns_topic_arn`. Per-alarm `notify_on_ok` (default `true`) controls whether the green "recovered" message is sent. See variable for fields/defaults.                               |
 | `backup_failed_alarm_enabled`        | `bool`         | no       | `true`              | Built-in `backup-failed` alarm: a backup job failed or expired, or a copy job failed, within an hour (`NumberOfBackupJobsFailed` + `NumberOfBackupJobsExpired` + `NumberOfCopyJobsFailed` > 0). Auto-skipped when `alarm_sns_topic_arn` is null. `false` opts out. |
@@ -308,8 +377,9 @@ consumer.
 
 ## Outputs
 
-| Name                   | Description                                   |
-| ---------------------- | --------------------------------------------- |
-| `lambda_function_arn`  | ARN of the slack-notifier lambda.             |
-| `lambda_function_name` | Name of the lambda.                           |
-| `metric_alarm_arns`    | Map of metric-alarm key to created alarm ARN. |
+| Name                   | Description                                                                                   |
+| ---------------------- | --------------------------------------------------------------------------------------------- |
+| `lambda_function_arn`  | ARN of the slack-notifier lambda.                                                             |
+| `lambda_function_name` | Name of the lambda.                                                                           |
+| `metric_alarm_arns`    | Map of metric-alarm key to created alarm ARN.                                                 |
+| `event_alert_patterns` | Event pattern of each event alert, keyed like `event_alerts`, for the event-forwarder module. |

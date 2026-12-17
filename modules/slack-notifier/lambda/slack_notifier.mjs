@@ -1,4 +1,4 @@
-// Entry point. Two registries of small, self-contained handlers, each in its own
+// Entry point. Registries of small, self-contained handlers, each in its own
 // file, are loaded here and looped over:
 //   - messages/ : SNS payloads (a CloudWatch alarm, or a plain notification),
 //                 matched by a predicate.
@@ -7,6 +7,8 @@
 //                 which is also what a manual invocation sends.
 //   - subscriptions/ : batches a CloudWatch Logs subscription filter delivers,
 //                 dispatched by the subscription's `format`.
+//   - events/   : an event an event_alerts rule matched, which the rule's input
+//                 template wraps with the alert's settings.
 // Adding an alert is a new file plus one import line below, not a branch here.
 
 import { gunzipSync } from 'node:zlib'
@@ -26,6 +28,7 @@ import alarmReminder from './checks/alarm-reminder.mjs'
 import alarm from './messages/alarm.mjs'
 import notification from './messages/notification.mjs'
 import cloudtrail from './subscriptions/cloudtrail.mjs'
+import eventAlert from './events/event-alert.mjs'
 
 // Order matters: notification.matches() is the catch-all, so it stays last.
 const MESSAGES = [alarm, notification]
@@ -52,6 +55,8 @@ export async function handler(event, context) {
 
   if (event.action === alarmReminder.action) {
     return runReminder(partition)
+  } else if (eventAlert.matches(event)) {
+    await eventAlert.handle(event, partition)
   } else if ('awslogs' in event) {
     await handleLogSubscription(event, partition)
   } else if ('Records' in event) {
@@ -249,3 +254,10 @@ export {
   buildCloudTrailPayload
 } from './subscriptions/cloudtrail.mjs'
 export { buildNotificationPayload } from './messages/notification.mjs'
+export {
+  lookupPath,
+  findResource,
+  fillPlaceholders,
+  buildCloudTrailEventUrl,
+  buildEventAlertPayload
+} from './events/event-alert.mjs'

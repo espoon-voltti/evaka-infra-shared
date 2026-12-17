@@ -133,6 +133,50 @@ variable "log_subscriptions" {
   }
 }
 
+variable "event_alerts" {
+  description = <<-EOT
+    EventBridge rules whose matching events the lambda posts to Slack one by
+    one as they happen, keyed by a short name that becomes the rule name's
+    suffix. For events that need a person at once and have no metric to alarm
+    on.
+
+    event_pattern is the rule's event pattern (JSON). title is the message
+    headline. runbook is Slack mrkdwn shown under "What to do", in which
+    {region}, {account} and {resource} become the event's own. fields adds
+    message fields, each a label and a dotted path into the event (e.g.
+    "detail.responseElements.deletionDate"); a field the event lacks is left
+    out. resource_path is the dotted path to the resource the alert is about,
+    for when the default (the first resource of a CloudTrail event, else the
+    event's first resource) is not it. channel overrides the account's Slack
+    channel for this alert alone.
+
+    The rules see events of the lambda's own region only; the event-forwarder
+    module brings another region's events here.
+  EOT
+  type = map(object({
+    event_pattern = string
+    title         = string
+    runbook       = optional(string, "")
+    fields = optional(list(object({
+      label = string
+      path  = string
+    })), [])
+    resource_path = optional(string)
+    channel       = optional(string)
+  }))
+  default = {}
+
+  validation {
+    condition     = alltrue([for key in keys(var.event_alerts) : can(regex("^[a-z0-9-]+$", key))])
+    error_message = "event_alerts keys may contain only lowercase letters, digits and hyphens, since they become part of rule names and permission statement IDs."
+  }
+
+  validation {
+    condition     = alltrue([for alert in var.event_alerts : can(jsondecode(alert.event_pattern))])
+    error_message = "event_alerts[*].event_pattern must be JSON."
+  }
+}
+
 variable "log_query_seconds" {
   description = "Sliding window length for the log-error scan (seconds). The 5-minute EventBridge schedule is hardcoded; the lambda's overlap and CloudWatch-indexing-delay constants assume that cadence."
   type        = number

@@ -41,7 +41,12 @@ const {
   buildInsightsFields,
   discoverLogGroupNames,
   resolveSourceLogGroupNames,
-  deriveSourceLabel
+  deriveSourceLabel,
+  lookupPath,
+  findResource,
+  fillPlaceholders,
+  buildCloudTrailEventUrl,
+  buildEventAlertPayload
 } = await import('./slack_notifier.mjs')
 
 // The webhook cache is module-scope state in lib.mjs. Each caching test needs a
@@ -2507,6 +2512,341 @@ describe('handler on a log subscription event', () => {
         ),
         context
       ),
+      /Failed to post to Slack/
+    )
+  })
+})
+
+// ---------------------------------------------------------------------------
+// Event alerts
+// ---------------------------------------------------------------------------
+
+const KEY_ARN =
+  'arn:aws:kms:eu-north-1:111111111111:key/1234abcd-12ab-34cd-56ef-1234567890ab'
+
+// An EventBridge event as a forwarded eu-north-1 ScheduleKeyDeletion arrives.
+function kmsDeletionEvent(detailOverrides = {}) {
+  return {
+    version: '0',
+    id: 'evt-1',
+    'detail-type': 'AWS API Call via CloudTrail',
+    source: 'aws.kms',
+    account: '111111111111',
+    time: '2026-12-17T10:15:00Z',
+    region: 'eu-north-1',
+    resources: [],
+    detail: {
+      eventVersion: '1.11',
+      userIdentity: SSO_ADMIN,
+      eventSource: 'kms.amazonaws.com',
+      eventName: 'ScheduleKeyDeletion',
+      requestParameters: {
+        keyId: '1234abcd-12ab-34cd-56ef-1234567890ab',
+        pendingWindowInDays: 7
+      },
+      responseElements: {
+        keyId: KEY_ARN,
+        deletionDate: 'Dec 24, 2026, 12:00:00 AM',
+        keyState: 'PendingDeletion'
+      },
+      resources: [
+        { accountId: '111111111111', type: 'AWS::KMS::Key', ARN: KEY_ARN }
+      ],
+      eventID: 'ct-event-1',
+      ...detailOverrides
+    }
+  }
+}
+
+const KMS_ALERT = {
+  title: 'KMS key scheduled for deletion',
+  namePrefix: 'example-utility',
+  runbook:
+    'Cancel it: `aws kms cancel-key-deletion --region {region} --key-id {resource}`',
+  fields: [
+    { label: 'Deletion date', path: 'detail.responseElements.deletionDate' }
+  ],
+  resourcePath: null,
+  channel: null
+}
+
+function fieldTexts(payload) {
+  return payload.attachments[0].blocks[0].fields.map((f) => f.text)
+}
+
+describe('lookupPath', () => {
+  it('follows a dotted path through objects and arrays', () => {
+    assert.equal(
+      lookupPath(kmsDeletionEvent(), 'detail.resources.0.ARN'),
+      KEY_ARN
+    )
+  })
+
+  it('returns undefined for a path the event lacks', () => {
+    assert.equal(
+      lookupPath(kmsDeletionEvent(), 'detail.missing.deeper'),
+      undefined
+    )
+  })
+})
+
+describe('findResource', () => {
+  it('prefers the resource path of the alert', () => {
+    const alert = { resourcePath: 'detail.requestParameters.keyId' }
+    assert.equal(
+      findResource(alert, kmsDeletionEvent()),
+      '1234abcd-12ab-34cd-56ef-1234567890ab'
+    )
+  })
+
+  it('falls back to the first CloudTrail resource when the path is missing', () => {
+    const alert = { resourcePath: 'detail.requestParameters.nothing' }
+    assert.equal(findResource(alert, kmsDeletionEvent()), KEY_ARN)
+  })
+
+  it('uses the resources of a non-CloudTrail event', () => {
+    const event = { resources: ['arn:aws:guardduty:eu-west-1:1:detector/x'] }
+    assert.equal(
+      findResource({}, event),
+      'arn:aws:guardduty:eu-west-1:1:detector/x'
+    )
+  })
+
+  it('is empty when the event names no resource', () => {
+    assert.equal(findResource({}, { resources: [] }), '')
+  })
+})
+
+describe('fillPlaceholders', () => {
+  it('replaces the known placeholders', () => {
+    assert.equal(
+      fillPlaceholders('{region} {account} {resource} {region}', {
+        region: 'eu-north-1',
+        account: '111111111111',
+        resource: 'key-1'
+      }),
+      'eu-north-1 111111111111 key-1 eu-north-1'
+    )
+  })
+
+  // A command with an empty --key-id would fail confusingly; the placeholder
+  // at least shows what is missing.
+  it('leaves a placeholder without a value as it is', () => {
+    assert.equal(
+      fillPlaceholders('--key-id {resource} {other}', { resource: '' }),
+      '--key-id {resource} {other}'
+    )
+  })
+})
+
+describe('buildCloudTrailEventUrl', () => {
+  it('links to the event in its own region', () => {
+    assert.equal(
+      buildCloudTrailEventUrl('ct-event-1', 'eu-north-1'),
+      'https://eu-north-1.console.aws.amazon.com/cloudtrail/home?region=eu-north-1#/events/ct-event-1'
+    )
+  })
+
+  it('uses the sovereign cloud console domain in aws-eusc', () => {
+    assert.ok(
+      buildCloudTrailEventUrl('id', 'eusc-de-east-1', 'aws-eusc').startsWith(
+        'https://eusc-de-east-1.console.amazonaws-eusc.eu/'
+      )
+    )
+  })
+})
+
+describe('buildEventAlertPayload', () => {
+  it('shows a CloudTrail API call with its caller, resource and fields', () => {
+    const payload = buildEventAlertPayload(KMS_ALERT, kmsDeletionEvent())
+    const blocks = payload.attachments[0].blocks
+
+    assert.equal(payload.attachments[0].color, '#d32f2f')
+    assert.equal(
+      blocks[0].text.text,
+      ':rotating_light: *KMS key scheduled for deletion* in *example-utility*'
+    )
+    assert.deepEqual(fieldTexts(payload), [
+      '*Action*\n`ScheduleKeyDeletion`',
+      '*By*\n`someone@example.com (AdministratorAccess)`',
+      `*Resource*\n\`${KEY_ARN}\``,
+      '*Time*\n2026-12-17 12:15',
+      '*Deletion date*\nDec 24, 2026, 12:00:00 AM'
+    ])
+  })
+
+  it('fills the runbook with the region and resource of the event', () => {
+    const payload = buildEventAlertPayload(KMS_ALERT, kmsDeletionEvent())
+    assert.equal(
+      payload.attachments[0].blocks[1].text.text,
+      '*What to do*\nCancel it: ' +
+        `\`aws kms cancel-key-deletion --region eu-north-1 --key-id ${KEY_ARN}\``
+    )
+  })
+
+  it('links to the CloudTrail event and names the region and account', () => {
+    const blocks = buildEventAlertPayload(KMS_ALERT, kmsDeletionEvent())
+      .attachments[0].blocks
+    assert.ok(blocks[2].text.text.includes('#/events/ct-event-1'))
+    assert.ok(blocks[2].text.text.includes('region=eu-north-1'))
+    assert.equal(blocks[3].type, 'context')
+    assert.equal(
+      blocks[3].elements[0].text,
+      'eu-north-1 · account 111111111111'
+    )
+  })
+
+  it('says when the call failed', () => {
+    const payload = buildEventAlertPayload(
+      KMS_ALERT,
+      kmsDeletionEvent({ errorCode: 'AccessDeniedException' })
+    )
+    assert.equal(
+      fieldTexts(payload)[0],
+      '*Action*\n`ScheduleKeyDeletion` failed: `AccessDeniedException`'
+    )
+  })
+
+  it('shows the type of another event and leaves out the CloudTrail link', () => {
+    const payload = buildEventAlertPayload(
+      { title: 'Finding', namePrefix: 'example-prod' },
+      {
+        'detail-type': 'GuardDuty Finding',
+        region: 'eu-west-1',
+        account: '222222222222',
+        time: '2026-12-17T10:15:00Z',
+        resources: ['arn:aws:guardduty:eu-west-1:222222222222:detector/x'],
+        detail: { severity: 8 }
+      }
+    )
+    const blocks = payload.attachments[0].blocks
+
+    assert.deepEqual(fieldTexts(payload), [
+      '*Event*\nGuardDuty Finding',
+      '*Resource*\n`arn:aws:guardduty:eu-west-1:222222222222:detector/x`',
+      '*Time*\n2026-12-17 12:15'
+    ])
+    assert.equal(blocks.length, 2)
+    assert.equal(blocks[1].type, 'context')
+  })
+
+  it('escapes Slack markup in values taken from the event', () => {
+    const payload = buildEventAlertPayload(
+      { title: 'T', fields: [{ label: 'Name', path: 'detail.name' }] },
+      { 'detail-type': 'X', detail: { name: '<!channel> & co' } }
+    )
+    assert.ok(fieldTexts(payload).includes('*Name*\n&lt;!channel&gt; &amp; co'))
+  })
+
+  it('shows an object field as JSON and leaves out a missing one', () => {
+    const payload = buildEventAlertPayload(
+      {
+        title: 'T',
+        fields: [
+          { label: 'Params', path: 'detail.requestParameters' },
+          { label: 'Missing', path: 'detail.nothing' }
+        ]
+      },
+      { 'detail-type': 'X', detail: { requestParameters: { a: 1 } } }
+    )
+    assert.deepEqual(fieldTexts(payload), ['*Event*\nX', '*Params*\n{"a":1}'])
+  })
+
+  // Slack rejects a section with more than 10 fields, failing the whole post.
+  it('keeps at most 10 fields', () => {
+    const fields = Array.from({ length: 12 }, (_, i) => ({
+      label: `F${i}`,
+      path: 'detail.value'
+    }))
+    const payload = buildEventAlertPayload(
+      { title: 'T', fields },
+      { 'detail-type': 'X', detail: { value: 'v' } }
+    )
+    assert.equal(fieldTexts(payload).length, 10)
+  })
+
+  it('truncates a runbook that Slack would reject', () => {
+    const payload = buildEventAlertPayload(
+      { title: 'T', runbook: 'x'.repeat(5000) },
+      { 'detail-type': 'X' }
+    )
+    assert.ok(payload.attachments[0].blocks[1].text.text.length < 3000)
+  })
+
+  it('has no runbook section without a runbook', () => {
+    const blocks = buildEventAlertPayload({ title: 'T', runbook: '' }, {})
+      .attachments[0].blocks
+    assert.deepEqual(
+      blocks.map((b) => b.type),
+      ['section', 'context']
+    )
+  })
+})
+
+describe('handler on an event alert', () => {
+  let originalFetch
+  let originalLog
+  let posted
+  let fetchResponse
+
+  const context = {
+    invokedFunctionArn:
+      'arn:aws:lambda:eu-west-1:123456789012:function:test-slack-notifier'
+  }
+
+  beforeEach(() => {
+    originalFetch = globalThis.fetch
+    originalLog = console.log
+    console.log = () => {}
+    posted = []
+    fetchResponse = { ok: true, status: 200 }
+    globalThis.fetch = async (_url, init) => {
+      posted.push(JSON.parse(init.body))
+      return fetchResponse
+    }
+    ssmStub.reset()
+    process.env.SLACK_CHANNEL = '#alerts'
+  })
+
+  afterEach(() => {
+    globalThis.fetch = originalFetch
+    console.log = originalLog
+    delete process.env.SLACK_CHANNEL
+  })
+
+  it('posts the alert to the channel of the account', async () => {
+    const { handler } = await freshModule()
+    await handler({ eventAlert: KMS_ALERT, event: kmsDeletionEvent() }, context)
+
+    assert.equal(posted.length, 1)
+    assert.equal(posted[0].channel, '#alerts')
+    assert.ok(
+      posted[0].attachments[0].blocks[0].text.text.includes(
+        'KMS key scheduled for deletion'
+      )
+    )
+  })
+
+  it('posts to the channel of the alert when it has one', async () => {
+    const { handler } = await freshModule()
+    await handler(
+      {
+        eventAlert: { ...KMS_ALERT, channel: '#security' },
+        event: kmsDeletionEvent()
+      },
+      context
+    )
+
+    assert.equal(posted[0].channel, '#security')
+  })
+
+  // Lambda retries a failed asynchronous invocation, so the error must reach it.
+  it('fails the invocation when Slack rejects the post', async () => {
+    fetchResponse = { ok: false, status: 500, text: async () => 'down' }
+    const { handler } = await freshModule()
+
+    await assert.rejects(
+      handler({ eventAlert: KMS_ALERT, event: kmsDeletionEvent() }, context),
       /Failed to post to Slack/
     )
   })
