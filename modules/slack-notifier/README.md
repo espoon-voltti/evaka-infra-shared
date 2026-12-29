@@ -235,6 +235,31 @@ and permission set of an Identity Center user), the event names with counts,
 any error codes, and a Logs Insights link to the batch's events. Request
 parameters, source addresses and user agents are left out of Slack.
 
+A subscription can add rules of its own, checked after the table. A rule lists
+the events it covers by event source, and leaves out those any of its `unless`
+conditions holds for: a dotted field of the event that starts with `prefix` or
+contains `contains`. A condition on a field the event does not have never
+holds. `include_failed = false` leaves out calls that failed. The rule's `help`,
+when set, is posted once under the rule's lines in each message:
+
+```hcl
+rules = [{
+  title  = "Role without the approved boundary"
+  help   = "Give the role the approved boundary in the Terraform that made it."
+  events = {
+    "iam.amazonaws.com" = ["CreateRole", "PutRolePermissionsBoundary", "DeleteRolePermissionsBoundary"]
+  }
+  include_failed = false
+  unless = [
+    { field = "requestParameters.permissionsBoundary", contains = ":policy/approved/" },
+    { field = "requestParameters.path", prefix = "/aws-reserved/" },
+  ]
+}]
+```
+
+The rules reach the lambda in its environment, which holds 4 KB in all, so keep
+them and their help short.
+
 A failed post fails the invocation, so Lambda retries it twice; after that the
 events are only in the log group. Watch the lambda's `Errors` metric to know
 when that happened.

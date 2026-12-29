@@ -115,6 +115,14 @@ variable "log_subscriptions" {
     in the messages; an account missing from it is shown by id. channel
     overrides the account's Slack channel for this subscription alone.
 
+    rules adds the subscription's own rules, checked after the table. A rule
+    reports the events in events (event source => event names) except those any
+    of its unless conditions holds for: a dotted field of the event that starts
+    with prefix or contains contains. A condition on a field the event does not
+    have never holds. include_failed = false leaves out calls that failed. help,
+    when set, is posted once under the rule's lines in each message. The rules
+    reach the lambda in its environment, which holds 4 KB in all.
+
     A log group takes at most two subscription filters, counting any it already
     has.
   EOT
@@ -124,12 +132,34 @@ variable "log_subscriptions" {
     filter_pattern = optional(string, "")
     account_names  = optional(map(string), {})
     channel        = optional(string)
+    rules = optional(list(object({
+      title          = string
+      help           = optional(string)
+      events         = map(list(string))
+      include_failed = optional(bool, true)
+      unless = optional(list(object({
+        field    = string
+        prefix   = optional(string)
+        contains = optional(string)
+      })), [])
+    })), [])
   }))
   default = {}
 
   validation {
     condition     = alltrue([for s in var.log_subscriptions : contains(["cloudtrail"], s.format)])
     error_message = "log_subscriptions[*].format must be \"cloudtrail\"."
+  }
+
+  validation {
+    condition = alltrue(flatten([
+      for s in var.log_subscriptions : [
+        for rule in s.rules : [
+          for condition in rule.unless : condition.prefix != null || condition.contains != null
+        ]
+      ]
+    ]))
+    error_message = "log_subscriptions[*].rules[*].unless[*] must set prefix or contains."
   }
 }
 

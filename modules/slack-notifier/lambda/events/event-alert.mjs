@@ -2,7 +2,13 @@
 // rule's input template wraps the whole event with the alert's own settings, so
 // a new alert is Terraform configuration only.
 
-import { REGION, postToSlack, formatDateTime, consoleDomain } from '../lib.mjs'
+import {
+  REGION,
+  postToSlack,
+  formatDateTime,
+  consoleDomain,
+  lookupPath
+} from '../lib.mjs'
 import { formatPrincipal } from '../subscriptions/cloudtrail.mjs'
 
 const CLOUDTRAIL_DETAIL_TYPE = 'AWS API Call via CloudTrail'
@@ -12,12 +18,6 @@ const CLOUDTRAIL_DETAIL_TYPE = 'AWS API Call via CloudTrail'
 const MAX_SECTION_LENGTH = 2900
 const MAX_FIELDS = 10
 const MAX_FIELD_LENGTH = 1900
-
-export function lookupPath(object, path) {
-  return path
-    .split('.')
-    .reduce((value, key) => (value == null ? undefined : value[key]), object)
-}
 
 function truncate(text, max) {
   return text.length > max ? text.slice(0, max) + '...' : text
