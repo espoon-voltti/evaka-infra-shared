@@ -223,7 +223,8 @@ export {
   deriveSourceLabel,
   buildLogInsightsUrl,
   resolveMatchedCount,
-  formatRemainder
+  formatRemainder,
+  lookupPath
 } from './lib.mjs'
 export {
   buildQueryParts,
@@ -247,6 +248,7 @@ export {
 export { buildAlarmPayload } from './messages/alarm.mjs'
 export {
   RULES as CLOUDTRAIL_RULES,
+  compileRule,
   matchRule,
   formatPrincipal,
   groupMatches,
@@ -255,7 +257,6 @@ export {
 } from './subscriptions/cloudtrail.mjs'
 export { buildNotificationPayload } from './messages/notification.mjs'
 export {
-  lookupPath,
   findResource,
   fillPlaceholders,
   buildCloudTrailEventUrl,

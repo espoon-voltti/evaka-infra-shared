@@ -109,6 +109,7 @@ locals {
       format         = subscription.format
       account_names  = subscription.account_names
       channel        = subscription.channel
+      rules          = subscription.rules
     }
   }
 }
@@ -186,7 +187,7 @@ resource "aws_lambda_function" "slack_notifier" {
       LOG_GROUP_NAMES        = join(",", var.log_group_names)
       LOG_QUERY_SECONDS      = tostring(var.log_query_seconds)
       LOG_SOURCES_JSON       = jsonencode(var.log_sources)
-      LOG_SUBSCRIPTIONS_JSON = jsonencode({ for name, s in local.log_subscriptions : name => { format = s.format, account_names = s.account_names, channel = s.channel } })
+      LOG_SUBSCRIPTIONS_JSON = jsonencode({ for name, s in local.log_subscriptions : name => { format = s.format, account_names = s.account_names, channel = s.channel, rules = s.rules } })
       ALARM_SNS_TOPIC_ARN    = var.alarm_sns_topic_arn != null ? var.alarm_sns_topic_arn : ""
     }
   }

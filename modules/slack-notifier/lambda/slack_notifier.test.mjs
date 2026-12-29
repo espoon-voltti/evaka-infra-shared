@@ -17,6 +17,7 @@ const {
   buildAlarmPayload,
   buildNotificationPayload,
   CLOUDTRAIL_RULES,
+  compileRule,
   matchRule,
   formatPrincipal,
   groupMatches,
@@ -2204,6 +2205,130 @@ describe('matchRule', () => {
   })
 })
 
+describe('compileRule', () => {
+  const rule = compileRule(
+    {
+      title: 'Role without the approved boundary',
+      help: 'Give the role the approved boundary.',
+      events: {
+        'iam.amazonaws.com': [
+          'CreateRole',
+          'PutRolePermissionsBoundary',
+          'DeleteRolePermissionsBoundary'
+        ]
+      },
+      include_failed: false,
+      unless: [
+        {
+          field: 'requestParameters.permissionsBoundary',
+          prefix: null,
+          contains: ':policy/approved/'
+        },
+        {
+          field: 'requestParameters.path',
+          prefix: '/aws-reserved/',
+          contains: null
+        }
+      ]
+    },
+    0
+  )
+  const matches = (overrides) => rule.matches(trailRecord(overrides))
+
+  it('carries the title and help into the message', () => {
+    assert.equal(rule.title, 'Role without the approved boundary')
+    assert.equal(rule.help, 'Give the role the approved boundary.')
+  })
+
+  it('matches a listed event that no condition excludes', () => {
+    assert.ok(
+      matches({
+        eventName: 'CreateRole',
+        requestParameters: { roleName: 'app-tasks', path: '/' }
+      })
+    )
+  })
+
+  // The conditions are on fields this event does not have.
+  it('matches a listed event without the fields of the conditions', () => {
+    assert.ok(
+      matches({
+        eventName: 'DeleteRolePermissionsBoundary',
+        requestParameters: { roleName: 'app-tasks' }
+      })
+    )
+  })
+
+  it('leaves out an event a contains condition holds for', () => {
+    assert.ok(
+      !matches({
+        eventName: 'PutRolePermissionsBoundary',
+        requestParameters: {
+          roleName: 'app-tasks',
+          permissionsBoundary:
+            'arn:aws:iam::111111111111:policy/approved/Boundary'
+        }
+      })
+    )
+  })
+
+  it('leaves out an event a prefix condition holds for', () => {
+    assert.ok(
+      !matches({
+        eventName: 'CreateRole',
+        requestParameters: {
+          roleName: 'AWSReservedSSO_Reader_0123456789abcdef',
+          path: '/aws-reserved/sso.amazonaws.com/eu-west-1/'
+        }
+      })
+    )
+  })
+
+  it('leaves out failed calls when include_failed is false', () => {
+    assert.ok(
+      !matches({
+        eventName: 'CreateRole',
+        errorCode: 'AccessDenied',
+        requestParameters: { roleName: 'app-tasks', path: '/' }
+      })
+    )
+  })
+
+  it('reports failed calls by default', () => {
+    const anyCall = compileRule(
+      {
+        title: 'Role created',
+        events: { 'iam.amazonaws.com': ['CreateRole'] }
+      },
+      1
+    )
+    assert.ok(
+      anyCall.matches(
+        trailRecord({ eventName: 'CreateRole', errorCode: 'AccessDenied' })
+      )
+    )
+  })
+
+  it('ignores an event that is not listed', () => {
+    assert.ok(!matches({ eventName: 'ListRoles' }))
+    assert.ok(
+      !matches({ eventSource: 'ec2.amazonaws.com', eventName: 'CreateRole' })
+    )
+  })
+
+  it('is checked after the built-in rules', () => {
+    const rootCall = trailRecord({
+      userIdentity: { type: 'Root' },
+      eventName: 'CreateRole',
+      requestParameters: { roleName: 'app-tasks', path: '/' }
+    })
+    assert.equal(
+      matchRule(rootCall, [...CLOUDTRAIL_RULES, rule]).key,
+      'root-usage'
+    )
+  })
+})
+
 describe('formatPrincipal', () => {
   it('names the session and permission set of an Identity Center role', () => {
     assert.equal(
@@ -2383,6 +2508,32 @@ describe('buildCloudTrailPayload', () => {
     assert.ok(blocks.some((b) => b.text?.text.includes('2 more not shown')))
   })
 
+  it('adds the help of a rule once, however many of its groups are shown', () => {
+    const rule = {
+      key: 'subscription-0',
+      title: 'Role without the approved boundary',
+      help: 'Give the role the approved boundary.'
+    }
+    const blocks = buildCloudTrailPayload(
+      [
+        group({ rule, account: 'example-dev' }),
+        group({ rule, account: 'example-prod' }),
+        group()
+      ],
+      { logGroup: 'trail-logs' }
+    ).attachments[0].blocks
+    const helps = blocks.filter((b) =>
+      b.text?.text.startsWith(':information_source:')
+    )
+
+    assert.equal(helps.length, 1)
+    assert.ok(
+      helps[0].text.text.includes(
+        '*Role without the approved boundary*: Give the role the approved boundary.'
+      )
+    )
+  })
+
   it('queries the events by id', () => {
     assert.ok(
       buildEventsQuery(['a', 'b']).includes('filter eventID in ["a", "b"]')
@@ -2486,6 +2637,39 @@ describe('handler on a log subscription event', () => {
     )
 
     assert.equal(posted.length, 0)
+  })
+
+  it("applies the subscription's own rules and posts their help", async () => {
+    process.env.LOG_SUBSCRIPTIONS_JSON = JSON.stringify({
+      'test-slack-notifier-cloudtrail': {
+        format: 'cloudtrail',
+        channel: '#security',
+        account_names: {},
+        rules: [
+          {
+            title: 'Role created',
+            help: 'Check the role.',
+            events: { 'iam.amazonaws.com': ['CreateRole'] },
+            include_failed: true,
+            unless: []
+          }
+        ]
+      }
+    })
+    const { handler } = await freshModule()
+    await handler(
+      subscriptionEvent(
+        dataMessage([trailRecord({ eventName: 'CreateRole' })])
+      ),
+      context
+    )
+
+    assert.equal(posted.length, 1)
+    const texts = posted[0].attachments[0].blocks.map((b) => b.text?.text)
+    assert.ok(texts[0].includes('*Role created*'))
+    assert.ok(
+      texts.includes(':information_source: *Role created*: Check the role.')
+    )
   })
 
   it('skips a batch from a subscription filter it has no entry for', async () => {

@@ -5,7 +5,8 @@ import {
   REGION,
   postToSlack,
   formatTimestamp,
-  buildLogInsightsUrl
+  buildLogInsightsUrl,
+  lookupPath
 } from '../lib.mjs'
 
 const MAX_GROUPS_SHOWN = 10
@@ -23,7 +24,8 @@ const ADMINISTRATOR_ATTACH_EVENTS = [
 ]
 
 // An event is reported under the first rule it matches, so the order sets which
-// title a root user creating an access key, say, is shown with.
+// title a root user creating an access key, say, is shown with. A subscription's
+// own rules (compileRule) are checked after these.
 export const RULES = [
   {
     key: 'root-usage',
@@ -198,8 +200,34 @@ export const RULES = [
   }
 ]
 
-export function matchRule(event) {
-  return RULES.find((rule) => rule.matches(event)) ?? null
+// A condition on a field the event does not have never holds.
+function conditionHolds(event, { field, prefix, contains }) {
+  const value = lookupPath(event, field)
+  return (
+    typeof value === 'string' &&
+    (prefix == null || value.startsWith(prefix)) &&
+    (contains == null || value.includes(contains))
+  )
+}
+
+// A rule from a subscription's settings, as log_subscriptions[*].rules in
+// variables.tf describes them.
+export function compileRule(settings, index) {
+  const isListed = bySource(settings.events)
+  const unless = settings.unless ?? []
+  return {
+    key: `subscription-${index}`,
+    title: settings.title,
+    help: settings.help,
+    matches: (event) =>
+      isListed(event) &&
+      (settings.include_failed !== false || !event.errorCode) &&
+      !unless.some((condition) => conditionHolds(event, condition))
+  }
+}
+
+export function matchRule(event, rules = RULES) {
+  return rules.find((rule) => rule.matches(event)) ?? null
 }
 
 export function formatPrincipal(identity) {
@@ -233,10 +261,10 @@ export function formatPrincipal(identity) {
 
 // One group per rule, account and principal, so an apply's dozens of calls read
 // as one line with counts.
-export function groupMatches(records, accountNames = {}) {
+export function groupMatches(records, accountNames = {}, rules = RULES) {
   const groups = new Map()
   for (const { record, timestamp } of records) {
-    const rule = matchRule(record)
+    const rule = matchRule(record, rules)
     if (!rule) continue
 
     const accountId =
@@ -322,6 +350,19 @@ export function buildCloudTrailPayload(
     })
   }
 
+  const rulesWithHelp = new Set(
+    shown.map((group) => group.rule).filter((rule) => rule.help)
+  )
+  for (const rule of rulesWithHelp) {
+    blocks.push({
+      type: 'section',
+      text: {
+        type: 'mrkdwn',
+        text: `:information_source: *${rule.title}*: ${rule.help}`
+      }
+    })
+  }
+
   const eventIds = groups
     .flatMap((group) => group.eventIds)
     .slice(0, MAX_LINKED_EVENT_IDS)
@@ -374,9 +415,11 @@ function parseRecords(logEvents) {
 // Errors propagate on purpose: a failed invocation is retried by Lambda's async
 // retry, which a caught error would cancel.
 async function handle(batch, subscription, partition) {
+  const rules = [...RULES, ...(subscription.rules ?? []).map(compileRule)]
   const groups = groupMatches(
     parseRecords(batch.logEvents ?? []),
-    subscription.account_names
+    subscription.account_names,
+    rules
   )
   if (groups.length === 0) return
 

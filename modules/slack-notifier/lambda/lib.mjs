@@ -106,6 +106,12 @@ export function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms))
 }
 
+export function lookupPath(object, path) {
+  return path
+    .split('.')
+    .reduce((value, key) => (value == null ? undefined : value[key]), object)
+}
+
 export function consoleDomain(partition) {
   return partition === 'aws-eusc' ? 'amazonaws-eusc.eu' : 'aws.amazon.com'
 }
